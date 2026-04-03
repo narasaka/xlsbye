@@ -94,7 +94,17 @@ fn parse_sst_item(payload: &[u8]) -> Result<SharedStringEntry> {
 
     let utf16 = text.encode_utf16().collect::<Vec<_>>();
     let total_units = utf16.len();
-    let mut rich_runs = Vec::with_capacity(runs.len());
+    let mut rich_runs = Vec::with_capacity(runs.len() + 1);
+
+    if let Some((first_start, _)) = runs.first() {
+        if *first_start > 0 {
+            let prefix = String::from_utf16_lossy(&utf16[..*first_start]);
+            rich_runs.push(RichTextRun {
+                font_index: None,
+                text: prefix,
+            });
+        }
+    }
 
     for (index, (start, font_index)) in runs.iter().enumerate() {
         if *start > total_units {
@@ -232,6 +242,39 @@ mod tests {
                     font_index: Some(7),
                     text: "World".to_string(),
                 }
+            ])]
+        );
+    }
+
+    #[test]
+    fn preserves_leading_plain_segment_in_rich_string() {
+        let mut begin_payload = Vec::new();
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut item = vec![0x01u8];
+        item.extend_from_slice(&encode_wide_string("PrefixBold "));
+        item.extend_from_slice(&1u32.to_le_bytes());
+        item.extend_from_slice(&6u16.to_le_bytes());
+        item.extend_from_slice(&3u16.to_le_bytes());
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&encode_record(BRT_BEGIN_SST.as_u16(), &begin_payload));
+        data.extend_from_slice(&encode_record(BRT_SST_ITEM.as_u16(), &item));
+        data.extend_from_slice(&encode_record(BRT_END_SST.as_u16(), &[]));
+
+        let (sst, _) = parse_shared_strings(&data).expect("parse should succeed");
+        assert_eq!(
+            sst,
+            vec![SharedStringEntry::Rich(vec![
+                RichTextRun {
+                    font_index: None,
+                    text: "Prefix".to_string(),
+                },
+                RichTextRun {
+                    font_index: Some(3),
+                    text: "Bold ".to_string(),
+                },
             ])]
         );
     }
