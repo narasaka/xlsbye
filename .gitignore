@@ -1,0 +1,11 @@
+target/
+
+# Ignore Excel files in root (user working files)
+/*.xlsb
+/*.xlsx
+/*.xlsm
+
+# Allow test fixtures
+!tests/fixtures/**/*.xlsb
+!tests/fixtures/**/*.xlsx
+!tests/fixtures/**/*.xlsm

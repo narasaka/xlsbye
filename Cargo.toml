@@ -1,0 +1,44 @@
+[workspace]
+members = [
+    "crates/xlsbye-core",
+    "crates/xlsbye-opc",
+    "crates/xlsbye-biff12",
+    "crates/xlsbye-formula",
+    "crates/xlsbye-xml",
+    "crates/xlsbye-transcoder",
+    "crates/xlsbye-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.75"
+
+[workspace.dependencies]
+# Internal crates
+xlsbye-core = { path = "crates/xlsbye-core" }
+xlsbye-opc = { path = "crates/xlsbye-opc" }
+xlsbye-biff12 = { path = "crates/xlsbye-biff12" }
+xlsbye-formula = { path = "crates/xlsbye-formula" }
+xlsbye-xml = { path = "crates/xlsbye-xml" }
+xlsbye-transcoder = { path = "crates/xlsbye-transcoder" }
+
+# External dependencies
+clap = { version = "4", features = ["derive"] }
+quick-xml = { version = "0.37", features = ["serialize"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+memchr = "2"
+smallvec = "1"
+indexmap = "2"
+
+# Test dependencies
+insta = { version = "1", features = ["glob"] }
+assert_cmd = "2"
+predicates = "3"
+similar-asserts = "1"
+tempfile = "3"
