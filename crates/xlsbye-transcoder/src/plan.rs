@@ -47,8 +47,8 @@ pub struct ConversionPlan {
 }
 
 impl ConversionPlan {
-    pub fn build(reader: &PackageReader) -> Result<Self> {
-        let output_format = detect_output_format(reader)?;
+    pub fn build(reader: &PackageReader, requested_format: Option<OutputFormat>) -> Result<Self> {
+        let output_format = requested_format.unwrap_or(detect_output_format(reader)?);
         let manifest = reader.read_manifest()?;
         let part_names = reader.part_names()?;
         let part_set: HashSet<String> = part_names.iter().cloned().collect();
@@ -173,7 +173,7 @@ impl ConversionPlan {
             .filter(|name| name != "[Content_Types].xml")
             .filter(|name| !name.ends_with(".rels"))
             .filter(|name| !converted_parts.contains(name))
-            .filter(|name| !should_drop_part(name))
+            .filter(|name| !should_drop_part(name, output_format, &manifest))
             .collect();
 
         Ok(Self {
@@ -264,9 +264,13 @@ fn collapse_relative_segments(path: &str) -> String {
     out.join("/")
 }
 
-fn should_drop_part(name: &str) -> bool {
+fn should_drop_part(name: &str, output_format: OutputFormat, manifest: &Manifest) -> bool {
     let lower = name.to_lowercase();
     lower.contains("binaryindex")
         || lower == "xl/calcchain.bin"
         || lower == "xl/connections.bin"
+        || (matches!(output_format, OutputFormat::Xlsx)
+            && manifest
+                .content_type_for_part(name)
+                .is_some_and(|content_type| content_type == xlsbye_core::content_types::VBA_PROJECT_CT))
 }

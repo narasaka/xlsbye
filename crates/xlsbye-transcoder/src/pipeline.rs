@@ -2,7 +2,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use tracing::debug;
-use xlsbye_core::error::{Result, XlsByeError};
+use xlsbye_core::error::Result;
 use xlsbye_core::types::OutputFormat;
 use xlsbye_opc::package_reader::PackageReader;
 use xlsbye_opc::package_writer::PackageWriter;
@@ -19,7 +19,8 @@ use crate::worksheet::transcode_worksheet;
 
 pub fn convert(input: &Path, output: &Path) -> Result<()> {
     let reader = PackageReader::from_path(input)?;
-    let plan = ConversionPlan::build(&reader)?;
+    let requested_format = requested_output_format(output);
+    let plan = ConversionPlan::build(&reader, requested_format)?;
 
     let actual_output = resolve_output_path(output, plan.output_format)?;
     debug!(
@@ -117,7 +118,7 @@ pub fn convert(input: &Path, output: &Path) -> Result<()> {
         PackageRewriter::rewrite_manifest_xml(&input_manifest, plan.output_format)?;
     writer.write_part("[Content_Types].xml", &rewritten_content_types)?;
 
-    let rewritten_relationships = PackageRewriter::rewrite_relationships(&reader)?;
+    let rewritten_relationships = PackageRewriter::rewrite_relationships(&reader, plan.output_format)?;
     for part in &rewritten_relationships {
         let mut rels_xml = Vec::new();
         xlsbye_xml::rels::write_relationships(&mut rels_xml, &part.relationships)?;
@@ -135,16 +136,19 @@ fn resolve_output_path(requested_output: &Path, output_format: OutputFormat) -> 
     };
 
     match requested_output.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("xlsx") && matches!(output_format, OutputFormat::Xlsm) => {
-            Err(XlsByeError::InvalidXlsb(
-                "VBA project detected, output must use .xlsm extension".to_string(),
-            ))
-        }
         Some(ext)
             if ext.eq_ignore_ascii_case("xlsx") || ext.eq_ignore_ascii_case("xlsm") =>
         {
             Ok(requested_output.to_path_buf())
         }
         _ => Ok(requested_output.with_extension(expected_ext)),
+    }
+}
+
+fn requested_output_format(path: &Path) -> Option<OutputFormat> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("xlsx") => Some(OutputFormat::Xlsx),
+        Some(ext) if ext.eq_ignore_ascii_case("xlsm") => Some(OutputFormat::Xlsm),
+        _ => None,
     }
 }

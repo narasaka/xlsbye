@@ -92,16 +92,36 @@ fn converts_minimal_xlsb_package_end_to_end() {
 }
 
 #[test]
-fn macro_packages_require_xlsm_output_extension() {
+fn macro_packages_strip_vba_when_xlsx_is_requested() {
     let test_dir = unique_test_dir("pipeline-macro");
     fs::create_dir_all(&test_dir).expect("create test directory");
 
     let input_path = test_dir.join("input.xlsb");
     write_synthetic_xlsb(&input_path, true);
 
-    let invalid_output = test_dir.join("out.xlsx");
-    let err = convert(&input_path, &invalid_output).expect_err("xlsm should reject .xlsx output");
-    assert!(format!("{err}").contains(".xlsm"));
+    let xlsx_output = test_dir.join("out.xlsx");
+    convert(&input_path, &xlsx_output).expect("xlsx conversion should strip macros");
+
+    let xlsx_pkg = PackageReader::from_path(&xlsx_output).expect("open xlsx output package");
+    let xlsx_content_types = String::from_utf8(
+        xlsx_pkg
+            .read_part("[Content_Types].xml")
+            .expect("read xlsx content types"),
+    )
+    .expect("utf-8 xlsx content types");
+    assert!(xlsx_content_types.contains(XLSX_WORKBOOK));
+    assert!(!xlsx_content_types.contains(VBA_PROJECT_CT));
+
+    let xlsx_parts = xlsx_pkg.part_names().expect("list xlsx parts");
+    assert!(!xlsx_parts.iter().any(|p| p == "xl/vbaProject.bin"));
+
+    let workbook_rels = String::from_utf8(
+        xlsx_pkg
+            .read_part("xl/_rels/workbook.xml.rels")
+            .expect("read xlsx workbook rels"),
+    )
+    .expect("utf-8 xlsx workbook rels");
+    assert!(!workbook_rels.contains("vbaProject"));
 
     let output_without_ext = test_dir.join("out");
     convert(&input_path, &output_without_ext).expect("convert xlsb macro package");
@@ -343,7 +363,7 @@ fn worksheet_bin() -> Vec<u8> {
     row.extend_from_slice(&0u32.to_le_bytes());
     row.extend_from_slice(&0u32.to_le_bytes());
     row.extend_from_slice(&300u16.to_le_bytes());
-    row.extend_from_slice(&0x0010u16.to_le_bytes());
+    row.extend_from_slice(&0x2000u16.to_le_bytes());
     out.extend_from_slice(&encode_record(BRT_ROW_HDR.as_u16(), &row));
 
     let mut number_cell = Vec::new();
