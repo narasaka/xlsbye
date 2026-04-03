@@ -1,0 +1,14 @@
+[package]
+name = "xlsbye-opc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+xlsbye-core.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+indexmap.workspace = true
