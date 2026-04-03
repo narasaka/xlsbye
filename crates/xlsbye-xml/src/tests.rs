@@ -464,6 +464,12 @@ fn worksheet_xml_snapshot() {
             last_row: 10,
             last_col: 5,
         }),
+        sheet_views: Vec::new(),
+        sheet_format: Some(xlsbye_core::types::SheetFormatInfo {
+            default_row_height: 15.0,
+            outline_level_row: 0,
+            outline_level_col: 0,
+        }),
         columns: vec![ColumnInfo {
             min: 1,
             max: 1,
@@ -493,13 +499,14 @@ fn worksheet_xml_snapshot() {
 
     assert_snapshot!(&xml, @r#"
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac">
   <dimension ref="A1:E10"/>
+  <sheetFormatPr defaultRowHeight="15" x14ac:dyDescent="0.2"/>
   <cols>
     <col min="1" max="1" width="15" customWidth="1"/>
   </cols>
   <sheetData>
-    <row r="1" ht="15" customHeight="1">
+    <row r="1" spans="1:5" ht="15" customHeight="1" x14ac:dyDescent="0.2">
       <c r="A1" s="0" t="s">
         <v>0</v>
       </c>
@@ -533,6 +540,12 @@ fn worksheet_xml_writes_shared_formula_cells() {
             first_col: 4,
             last_row: 7,
             last_col: 4,
+        }),
+        sheet_views: Vec::new(),
+        sheet_format: Some(xlsbye_core::types::SheetFormatInfo {
+            default_row_height: 15.0,
+            outline_level_row: 0,
+            outline_level_col: 0,
         }),
         columns: Vec::new(),
         rows: vec![

@@ -2,7 +2,8 @@ use crate::shared_strings::write_text_node;
 use crate::writer::{Result, XmlWriter};
 use std::io::Write;
 use xlsbye_core::types::{
-    Cell, CellValue, ColumnInfo, MergeCells, RangeRef, RichTextRun, RowInfo,
+    Cell, CellValue, ColumnInfo, MergeCells, PaneInfo, RangeRef, RichTextRun, RowInfo,
+    SelectionInfo, SheetFormatInfo, SheetViewInfo,
 };
 use xlsbye_core::xml_names::{RELATIONSHIPS_NS, SPREADSHEET_NS};
 
@@ -15,6 +16,8 @@ pub struct SheetRow {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SheetData {
     pub dimension: Option<RangeRef>,
+    pub sheet_views: Vec<SheetViewInfo>,
+    pub sheet_format: Option<SheetFormatInfo>,
     pub columns: Vec<ColumnInfo>,
     pub rows: Vec<SheetRow>,
     pub merge_cells: MergeCells,
@@ -25,12 +28,36 @@ pub fn write_worksheet(writer: impl Write, sheet_data: &SheetData) -> Result<()>
     writer.write_xml_declaration()?;
     writer.write_start_element_with_ns(
         "worksheet",
-        [("", SPREADSHEET_NS), ("r", RELATIONSHIPS_NS)],
+        [
+            ("", SPREADSHEET_NS),
+            ("r", RELATIONSHIPS_NS),
+            ("x14ac", "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"),
+        ],
         std::iter::empty::<(&str, &str)>(),
     )?;
 
     if let Some(dimension) = &sheet_data.dimension {
         writer.write_empty_element("dimension", [("ref", range_ref_to_a1(dimension))])?;
+    }
+
+    if !sheet_data.sheet_views.is_empty() {
+        writer.write_start_element("sheetViews", std::iter::empty::<(&str, &str)>())?;
+        for sheet_view in &sheet_data.sheet_views {
+            write_sheet_view(&mut writer, sheet_view)?;
+        }
+        writer.write_end_element("sheetViews")?;
+    }
+
+    if let Some(sheet_format) = &sheet_data.sheet_format {
+        let mut attrs = vec![("defaultRowHeight".to_string(), trim_float(sheet_format.default_row_height))];
+        if sheet_format.outline_level_row != 0 {
+            attrs.push(("outlineLevelRow".to_string(), sheet_format.outline_level_row.to_string()));
+        }
+        if sheet_format.outline_level_col != 0 {
+            attrs.push(("outlineLevelCol".to_string(), sheet_format.outline_level_col.to_string()));
+        }
+        attrs.push(("x14ac:dyDescent".to_string(), "0.2".to_string()));
+        writer.write_empty_element("sheetFormatPr", attrs)?;
     }
 
     if !sheet_data.columns.is_empty() {
@@ -66,7 +93,7 @@ pub fn write_worksheet(writer: impl Write, sheet_data: &SheetData) -> Result<()>
 
     writer.write_start_element("sheetData", std::iter::empty::<(&str, &str)>())?;
     for row in &sheet_data.rows {
-        write_row(&mut writer, row)?;
+        write_row(&mut writer, row, sheet_data.sheet_format.as_ref())?;
     }
     writer.write_end_element("sheetData")?;
 
@@ -85,11 +112,17 @@ pub fn write_worksheet(writer: impl Write, sheet_data: &SheetData) -> Result<()>
     Ok(())
 }
 
-fn write_row<W: Write>(writer: &mut XmlWriter<W>, row: &SheetRow) -> Result<()> {
+fn write_row<W: Write>(writer: &mut XmlWriter<W>, row: &SheetRow, sheet_format: Option<&SheetFormatInfo>) -> Result<()> {
     let mut attrs = vec![("r".to_string(), row.info.row.to_string())];
+    if let Some((min_col, max_col)) = row.cells.first().zip(row.cells.last()).map(|(first, last)| (first.col, last.col)) {
+        attrs.push(("spans".to_string(), format!("{min_col}:{max_col}")));
+    }
 
+    let default_row_height = sheet_format.map(|format| format.default_row_height).unwrap_or(15.0);
+    if row.info.custom_height || (row.info.height - default_row_height).abs() > 0.0001 {
+        attrs.push(("ht".to_string(), trim_float(row.info.height)));
+    }
     if row.info.custom_height {
-        attrs.push(("ht".to_string(), row.info.height.to_string()));
         attrs.push(("customHeight".to_string(), "1".to_string()));
     }
     if row.info.style_index != 0 {
@@ -111,12 +144,90 @@ fn write_row<W: Write>(writer: &mut XmlWriter<W>, row: &SheetRow) -> Result<()> 
     if row.info.thick_bottom {
         attrs.push(("thickBot".to_string(), "1".to_string()));
     }
+    attrs.push(("x14ac:dyDescent".to_string(), "0.2".to_string()));
 
     writer.write_start_element("row", attrs)?;
     for cell in &row.cells {
         write_cell(writer, row.info.row, cell)?;
     }
     writer.write_end_element("row")
+}
+
+fn trim_float(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        let text = value.to_string();
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn write_sheet_view<W: Write>(writer: &mut XmlWriter<W>, sheet_view: &SheetViewInfo) -> Result<()> {
+    let mut attrs = vec![("workbookViewId".to_string(), sheet_view.workbook_view_id.to_string())];
+    if !sheet_view.show_grid_lines {
+        attrs.push(("showGridLines".to_string(), "0".to_string()));
+    }
+    if sheet_view.tab_selected {
+        attrs.push(("tabSelected".to_string(), "1".to_string()));
+    }
+    if sheet_view.top_left_row != 0 || sheet_view.top_left_col != 0 {
+        attrs.push((
+            "topLeftCell".to_string(),
+            cell_ref_zero_based_to_a1(sheet_view.top_left_row, sheet_view.top_left_col),
+        ));
+    }
+    if let Some(zoom_scale) = sheet_view.zoom_scale {
+        attrs.push(("zoomScale".to_string(), zoom_scale.to_string()));
+    }
+    if let Some(zoom_scale_normal) = sheet_view.zoom_scale_normal {
+        attrs.push(("zoomScaleNormal".to_string(), zoom_scale_normal.to_string()));
+    }
+
+    writer.write_start_element("sheetView", attrs)?;
+    if let Some(pane) = &sheet_view.pane {
+        write_pane(writer, pane)?;
+    }
+    for selection in &sheet_view.selections {
+        write_selection(writer, selection)?;
+    }
+    writer.write_end_element("sheetView")
+}
+
+fn write_pane<W: Write>(writer: &mut XmlWriter<W>, pane: &PaneInfo) -> Result<()> {
+    let mut attrs = vec![
+        ("xSplit".to_string(), split_to_string(pane.x_split)),
+        ("ySplit".to_string(), split_to_string(pane.y_split)),
+        (
+            "topLeftCell".to_string(),
+            cell_ref_zero_based_to_a1(pane.top_left_row, pane.top_left_col),
+        ),
+        ("activePane".to_string(), pane.active_pane.clone()),
+        ("state".to_string(), pane.state.clone()),
+    ];
+    attrs.retain(|(_, value)| !value.is_empty());
+    writer.write_empty_element("pane", attrs)
+}
+
+fn write_selection<W: Write>(writer: &mut XmlWriter<W>, selection: &SelectionInfo) -> Result<()> {
+    let mut attrs = Vec::new();
+    if let Some(pane) = &selection.pane {
+        attrs.push(("pane".to_string(), pane.clone()));
+    }
+    attrs.push(("activeCell".to_string(), selection.active_cell.clone()));
+    attrs.push(("sqref".to_string(), selection.sqref.clone()));
+    writer.write_empty_element("selection", attrs)
+}
+
+fn split_to_string(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        value.to_string()
+    }
+}
+
+fn cell_ref_zero_based_to_a1(row: u32, col: u32) -> String {
+    format!("{}{}", col_to_name(col + 1), row + 1)
 }
 
 fn write_cell<W: Write>(writer: &mut XmlWriter<W>, row: u32, cell: &Cell) -> Result<()> {

@@ -1,7 +1,9 @@
 use std::io::Write;
+use std::collections::BTreeMap;
 
 use xlsbye_biff12::record::worksheet::parse_worksheet;
 use xlsbye_core::error::Result;
+use xlsbye_core::types::SheetFormatInfo;
 use xlsbye_xml::worksheet::{write_worksheet, SheetData, SheetRow};
 
 pub fn transcode_worksheet(
@@ -11,8 +13,11 @@ pub fn transcode_worksheet(
     names: &[(String, String)],
 ) -> Result<()> {
     let parsed = parse_worksheet(sheet_bin, sheets, names)?;
+    let sheet_format = infer_sheet_format(&parsed.rows, &parsed.columns);
     let sheet_data = SheetData {
         dimension: parsed.dimension,
+        sheet_views: parsed.sheet_views,
+        sheet_format: Some(sheet_format),
         columns: parsed.columns,
         rows: parsed
             .rows
@@ -28,6 +33,40 @@ pub fn transcode_worksheet(
     let _hyperlinks = parsed.hyperlinks;
     write_worksheet(writer, &sheet_data)?;
     Ok(())
+}
+
+fn infer_sheet_format(rows: &[xlsbye_biff12::record::worksheet::ParsedRow], columns: &[xlsbye_core::types::ColumnInfo]) -> SheetFormatInfo {
+    let default_row_height = infer_default_row_height(rows);
+
+    SheetFormatInfo {
+        default_row_height,
+        outline_level_row: rows.iter().map(|row| row.info.outline_level).max().unwrap_or(0),
+        outline_level_col: columns.iter().map(|column| column.outline_level).max().unwrap_or(0),
+    }
+}
+
+fn infer_default_row_height(rows: &[xlsbye_biff12::record::worksheet::ParsedRow]) -> f64 {
+    let mut preferred: BTreeMap<i32, usize> = BTreeMap::new();
+    let mut fallback: BTreeMap<i32, usize> = BTreeMap::new();
+
+    for row in rows {
+        let key = (row.info.height * 100.0).round() as i32;
+        *fallback.entry(key).or_default() += 1;
+        if !row.info.custom_height {
+            *preferred.entry(key).or_default() += 1;
+        }
+    }
+
+    if preferred.keys().any(|height| *height >= 1400) {
+        preferred.remove(&1275);
+    }
+
+    preferred
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .or_else(|| fallback.into_iter().max_by_key(|(_, count)| *count))
+        .map(|(height, _)| f64::from(height) / 100.0)
+        .unwrap_or(15.0)
 }
 
 #[cfg(test)]
@@ -73,7 +112,7 @@ mod tests {
         row.extend_from_slice(&0u32.to_le_bytes());
         row.extend_from_slice(&3u32.to_le_bytes());
         row.extend_from_slice(&300u16.to_le_bytes());
-        row.extend_from_slice(&0x0010u16.to_le_bytes());
+        row.extend_from_slice(&0x2000u16.to_le_bytes());
         sheet_bin.extend_from_slice(&encode_record(0x0000, &row));
 
         let mut num_cell = Vec::new();
@@ -100,7 +139,8 @@ mod tests {
         let xml = String::from_utf8(out).expect("utf8");
 
         assert!(xml.contains("<dimension ref=\"A1:B1\"/>"));
-        assert!(xml.contains("<row r=\"1\" ht=\"15\" customHeight=\"1\" s=\"3\" customFormat=\"1\">"));
+        assert!(xml.contains("<sheetFormatPr defaultRowHeight=\"15\" x14ac:dyDescent=\"0.2\"/>"));
+        assert!(xml.contains("<row r=\"1\" spans=\"1:2\" ht=\"15\" customHeight=\"1\" s=\"3\" customFormat=\"1\" x14ac:dyDescent=\"0.2\">"));
         assert!(xml.contains("<c r=\"A1\" s=\"1\">"));
         assert!(xml.contains("<v>42.5</v>"));
         assert!(xml.contains("<c r=\"B1\" s=\"2\" t=\"b\">"));

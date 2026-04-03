@@ -78,10 +78,12 @@ fn converts_synthetic_xlsb_with_all_features() {
 
     let sheet1_xml = read_part_utf8(&output_pkg, "xl/worksheets/sheet1.xml");
     assert!(sheet1_xml.contains("<dimension ref=\"A1:E2\"/>"));
+    assert!(sheet1_xml.contains("<sheetFormatPr "));
     assert!(sheet1_xml.contains("<col min=\"1\" max=\"3\" width=\"12\" customWidth=\"1\"/>"));
     assert!(sheet1_xml.contains("<col min=\"4\" max=\"5\" width=\"20\" style=\"1\" customWidth=\"1\"/>"));
-    assert!(sheet1_xml.contains("<row r=\"1\" ht=\"15\" customHeight=\"1\">"));
-    assert!(sheet1_xml.contains("<row r=\"2\" ht=\"18\" customHeight=\"1\" s=\"1\" customFormat=\"1\">"));
+    assert!(sheet1_xml.contains("<row r=\"1\" spans=\"1:5\" ht=\"15\" customHeight=\"1\" x14ac:dyDescent=\"0.2\">"));
+    assert!(sheet1_xml.contains("<row r=\"2\""));
+    assert!(sheet1_xml.contains("ht=\"18\" customHeight=\"1\" s=\"1\" customFormat=\"1\""));
     assert!(sheet1_xml.contains("<c r=\"A1\" s=\"0\">"));
     assert!(sheet1_xml.contains("<v>123.25"));
     assert!(sheet1_xml.contains("<c r=\"B1\""));
@@ -350,14 +352,14 @@ fn build_sheet1_bin() -> Vec<u8> {
     col_2.extend_from_slice(&0x0002u16.to_le_bytes());
     out.extend_from_slice(&encode_record(BRT_COL_INFO.as_u16(), &col_2));
 
-    out.extend_from_slice(&encode_record(BRT_ROW_HDR.as_u16(), &row_hdr(0, 0, 300, 0x0010)));
+    out.extend_from_slice(&encode_record(BRT_ROW_HDR.as_u16(), &row_hdr(0, 0, 300, 0x2000)));
     out.extend_from_slice(&encode_record(BRT_CELL_REAL.as_u16(), &cell_real(0, 0, 123.25)));
     out.extend_from_slice(&encode_record(BRT_CELL_ISST.as_u16(), &cell_isst(1, 0, 0)));
     out.extend_from_slice(&encode_record(BRT_CELL_BOOL.as_u16(), &cell_bool(2, 1, true)));
     out.extend_from_slice(&encode_record(BRT_CELL_ERROR.as_u16(), &cell_error(3, 0, 0x17)));
     out.extend_from_slice(&encode_record(BRT_CELL_ST.as_u16(), &cell_inline_str(4, 0, "Inline")));
 
-    out.extend_from_slice(&encode_record(BRT_ROW_HDR.as_u16(), &row_hdr(1, 1, 360, 0x0010)));
+    out.extend_from_slice(&encode_record(BRT_ROW_HDR.as_u16(), &row_hdr(1, 1, 360, 0x2000)));
     out.extend_from_slice(&encode_record(
         BRT_FMLA_NUM.as_u16(),
         &cell_formula_num(0, 1, 3.0, formula_add_1_2()),
@@ -382,7 +384,7 @@ fn build_sheet2_bin() -> Vec<u8> {
     dimension.extend_from_slice(&0u32.to_le_bytes());
     dimension.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&encode_record(BRT_WS_DIM.as_u16(), &dimension));
-    out.extend_from_slice(&encode_record(BRT_ROW_HDR.as_u16(), &row_hdr(0, 0, 300, 0x0010)));
+    out.extend_from_slice(&encode_record(BRT_ROW_HDR.as_u16(), &row_hdr(0, 0, 300, 0x2000)));
     out.extend_from_slice(&encode_record(BRT_CELL_ST.as_u16(), &cell_inline_str(0, 0, "Hidden")));
     out
 }
