@@ -1,10 +1,14 @@
 use xlsbye_core::error::{Result, XlsByeError};
-use xlsbye_core::types::{Cell, CellError, CellValue, ColumnInfo, MergeCell, RangeRef, RowInfo};
+use xlsbye_core::types::{
+    Cell, CellError, CellValue, ColumnInfo, MergeCell, PaneInfo, RangeRef, RowInfo,
+    SelectionInfo, SheetViewInfo,
+};
 use xlsbye_formula::decompile::{decompile_formula, decompile_shared_formula};
 
 use super::cursor::RecordCursor;
 use super::header::RecordIter;
 use super::ids::{
+    BRT_BEGIN_WS_VIEW, BRT_END_WS_VIEW, BRT_PANE, BRT_SEL,
     BRT_CELL_BLANK, BRT_CELL_BOOL, BRT_CELL_ERROR, BRT_CELL_ISST, BRT_CELL_REAL, BRT_CELL_RK,
     BRT_CELL_ST, BRT_COL_INFO, BRT_FMLA_BOOL, BRT_FMLA_ERROR, BRT_FMLA_NUM, BRT_FMLA_STRING,
     BRT_H_LINK, BRT_MERGE_CELL, BRT_ROW_HDR, BRT_SHR_FMLA, BRT_WS_DIM,
@@ -28,6 +32,7 @@ const PENDING_SHARED_FORMULA_INDEX: u32 = u32::MAX;
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedWorksheet {
     pub dimension: Option<RangeRef>,
+    pub sheet_views: Vec<SheetViewInfo>,
     pub columns: Vec<ColumnInfo>,
     pub rows: Vec<ParsedRow>,
     pub merge_cells: Vec<MergeCell>,
@@ -56,6 +61,7 @@ pub fn parse_worksheet(
 ) -> Result<ParsedWorksheet> {
     let mut parsed = ParsedWorksheet {
         dimension: None,
+        sheet_views: Vec::new(),
         columns: Vec::new(),
         rows: Vec::new(),
         merge_cells: Vec::new(),
@@ -71,6 +77,23 @@ pub fn parse_worksheet(
             ty if ty == BRT_WS_DIM.as_u16() => {
                 parsed.dimension = Some(parse_range_ref(payload)?);
             }
+            ty if ty == BRT_BEGIN_WS_VIEW.as_u16() => {
+                parsed.sheet_views.push(parse_sheet_view(payload)?);
+            }
+            ty if ty == BRT_PANE.as_u16() => {
+                if let Some(sheet_view) = parsed.sheet_views.last_mut() {
+                    sheet_view.pane = Some(parse_pane(payload)?);
+                }
+            }
+            ty if ty == BRT_SEL.as_u16() => {
+                if let Some(sheet_view) = parsed.sheet_views.last_mut() {
+                    let pane = sheet_view.pane.as_ref();
+                    if let Some(selection) = parse_selection(payload, pane)? {
+                        sheet_view.selections.push(selection);
+                    }
+                }
+            }
+            ty if ty == BRT_END_WS_VIEW.as_u16() => {}
             ty if ty == BRT_COL_INFO.as_u16() => {
                 parsed.columns.push(parse_col_info(payload)?);
             }
@@ -250,13 +273,131 @@ fn parse_row_header(payload: &[u8]) -> Result<RowInfo> {
         row,
         height: f64::from(miy_rw) / 20.0,
         style_index,
-        hidden: flags & 0x0020 != 0,
-        custom_height: flags & 0x0010 != 0,
+        hidden: flags & 0x1000 != 0,
+        custom_height: flags & 0x2000 != 0,
         outline_level: ((flags >> 8) & 0x7) as u8,
-        collapsed: flags & 0x1000 != 0,
-        thick_top: flags & 0x0040 != 0,
-        thick_bottom: flags & 0x0080 != 0,
+        collapsed: flags & 0x0800 != 0,
+        thick_top: flags & 0x4000 != 0,
+        thick_bottom: flags & 0x8000 != 0,
     })
+}
+
+fn parse_sheet_view(payload: &[u8]) -> Result<SheetViewInfo> {
+    let mut cursor = RecordCursor::new(payload);
+    let flags = cursor.read_u32()?;
+    let top_left_col = cursor.read_u16()?;
+    let top_left_row = cursor.read_u16()?;
+    cursor.skip(6)?;
+    let _view = cursor.read_u16()?;
+    let _color_id = cursor.read_u16()?;
+    let zoom_scale = u32::from(cursor.read_u16()?);
+    let zoom_scale_normal = u32::from(cursor.read_u16()?);
+    let workbook_view_id = u32::from(cursor.read_u16()?);
+    let _ = cursor.read_u16()?;
+
+    Ok(SheetViewInfo {
+        tab_selected: flags & 0x40 != 0,
+        show_grid_lines: false,
+        top_left_row: u32::from(top_left_row),
+        top_left_col: u32::from(top_left_col),
+        zoom_scale: (zoom_scale != 0).then_some(zoom_scale),
+        zoom_scale_normal: (zoom_scale_normal != 0).then_some(zoom_scale_normal),
+        workbook_view_id,
+        pane: None,
+        selections: Vec::new(),
+    })
+}
+
+fn parse_pane(payload: &[u8]) -> Result<PaneInfo> {
+    let mut cursor = RecordCursor::new(payload);
+    let x_split = cursor.read_f64()?;
+    let y_split = cursor.read_f64()?;
+    let top_left_row = cursor.read_u32()?;
+    let top_left_col = cursor.read_u32()?;
+    let _reserved = cursor.read_u32()?;
+    let active_pane = pane_name(u32::from(cursor.read_u8()?)).unwrap_or("bottomRight").to_string();
+
+    Ok(PaneInfo {
+        x_split,
+        y_split,
+        top_left_row,
+        top_left_col,
+        active_pane,
+        state: "frozen".to_string(),
+    })
+}
+
+fn parse_selection(payload: &[u8], pane: Option<&PaneInfo>) -> Result<Option<SelectionInfo>> {
+    let mut cursor = RecordCursor::new(payload);
+    let pane_code = cursor.read_u32()?;
+    let active_row = cursor.read_u32()?;
+    let active_col = cursor.read_u32()?;
+    let _active_cell_id = cursor.read_u32()?;
+    let ref_count = cursor.read_u32()?;
+    if ref_count == 0 {
+        return Ok(None);
+    }
+    let first_row = cursor.read_u32()?;
+    let last_row = cursor.read_u32()?;
+    let first_col = cursor.read_u32()?;
+    let last_col = cursor.read_u32()?;
+
+    let pane_name = pane_name(pane_code);
+    if pane_name == Some("topLeft") {
+        return Ok(None);
+    }
+
+    let (active_row, active_col, first_row, last_row, first_col, last_col) =
+        if pane_name == Some("topRight") {
+            let offset = pane.map(|pane| pane.top_left_col).unwrap_or(0);
+            (
+                active_row,
+                active_col + offset,
+                first_row,
+                last_row,
+                first_col + offset,
+                last_col + offset,
+            )
+        } else {
+            (active_row, active_col, first_row, last_row, first_col, last_col)
+        };
+
+    Ok(Some(SelectionInfo {
+        pane: pane_name.map(ToString::to_string),
+        active_cell: cell_ref_zero_based_to_a1(active_row, active_col),
+        sqref: range_ref_zero_based_to_a1(first_row, last_row, first_col, last_col),
+    }))
+}
+
+fn pane_name(code: u32) -> Option<&'static str> {
+    match code {
+        0 => Some("bottomRight"),
+        1 => Some("topRight"),
+        2 => Some("bottomLeft"),
+        3 => Some("topLeft"),
+        _ => None,
+    }
+}
+
+fn range_ref_zero_based_to_a1(first_row: u32, last_row: u32, first_col: u32, last_col: u32) -> String {
+    let start = cell_ref_zero_based_to_a1(first_row, first_col);
+    let end = cell_ref_zero_based_to_a1(last_row, last_col);
+    if start == end { start } else { format!("{start}:{end}") }
+}
+
+fn cell_ref_zero_based_to_a1(row: u32, col: u32) -> String {
+    format!("{}{}", col_to_name_zero_based(col), row + 1)
+}
+
+fn col_to_name_zero_based(mut col: u32) -> String {
+    let mut letters = Vec::new();
+    col += 1;
+    while col > 0 {
+        let rem = ((col - 1) % 26) as u8;
+        letters.push((b'A' + rem) as char);
+        col = (col - 1) / 26;
+    }
+    letters.iter().rev().collect()
 }
 
 fn parse_cell_header(cursor: &mut RecordCursor<'_>) -> Result<(u32, u32)> {
@@ -692,7 +833,7 @@ mod tests {
         col.extend_from_slice(&col_flags.to_le_bytes());
         data.extend_from_slice(&encode_record(BRT_COL_INFO.as_u16(), &col));
 
-        let row_flags = 0x0010u16 | 0x0020u16 | (2u16 << 8) | 0x1000u16;
+        let row_flags = 0x2000u16 | 0x1000u16 | (2u16 << 8) | 0x0800u16;
         data.extend_from_slice(&encode_record(
             BRT_ROW_HDR.as_u16(),
             &row_hdr_payload(0, 9, 400, row_flags),

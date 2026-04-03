@@ -445,6 +445,43 @@ pub struct RowInfo {
     pub thick_bottom: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaneInfo {
+    pub x_split: f64,
+    pub y_split: f64,
+    pub top_left_row: u32,
+    pub top_left_col: u32,
+    pub active_pane: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectionInfo {
+    pub pane: Option<String>,
+    pub active_cell: String,
+    pub sqref: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetViewInfo {
+    pub tab_selected: bool,
+    pub show_grid_lines: bool,
+    pub top_left_row: u32,
+    pub top_left_col: u32,
+    pub zoom_scale: Option<u32>,
+    pub zoom_scale_normal: Option<u32>,
+    pub workbook_view_id: u32,
+    pub pane: Option<PaneInfo>,
+    pub selections: Vec<SelectionInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetFormatInfo {
+    pub default_row_height: f64,
+    pub outline_level_row: u8,
+    pub outline_level_col: u8,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OutputFormat {
     Xlsx,
