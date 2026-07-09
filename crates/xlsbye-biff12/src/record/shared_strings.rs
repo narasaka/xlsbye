@@ -84,7 +84,11 @@ fn parse_sst_item(payload: &[u8]) -> Result<SharedStringEntry> {
 
     let run_count = usize::try_from(cursor.read_u32()?)
         .map_err(|_| XlsByeError::Biff12("rich text run count out of range".to_string()))?;
-    let mut runs = Vec::with_capacity(run_count);
+    // Each run is 4 bytes (u16 start + u16 font). run_count is attacker-controlled,
+    // so cap the pre-allocation by what the remaining payload could actually hold —
+    // otherwise a bogus count triggers a multi-GB allocation that aborts the process.
+    // A short count still fills exactly; a lying count just errors in the loop below.
+    let mut runs = Vec::with_capacity(run_count.min(cursor.remaining() / 4));
     for _ in 0..run_count {
         let start_index = usize::from(cursor.read_u16()?);
         let font_index = cursor.read_u16()?;
@@ -102,6 +106,12 @@ fn parse_sst_item(payload: &[u8]) -> Result<SharedStringEntry> {
     let mut rich_runs = Vec::with_capacity(runs.len() + 1);
 
     if let Some((first_start, _)) = runs.first() {
+        if *first_start > total_units {
+            return Err(XlsByeError::Biff12(format!(
+                "rich text run start index {} is out of bounds for string length {}",
+                first_start, total_units
+            )));
+        }
         if *first_start > 0 {
             let prefix = String::from_utf16_lossy(&utf16[..*first_start]);
             rich_runs.push(RichTextRun {
@@ -311,5 +321,53 @@ mod tests {
                 },
             ])]
         );
+    }
+
+    #[test]
+    fn rejects_rich_run_start_index_beyond_string_length() {
+        // Regression: a rich run whose start index exceeds the string's UTF-16
+        // length must return a clean error, not panic slicing `utf16[..start]`
+        // out of bounds. The leading run is the one that used to slice before the
+        // in-loop bounds check could run.
+        let mut begin_payload = Vec::new();
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut item = vec![0x01u8];
+        item.extend_from_slice(&encode_wide_string("Hi")); // 2 UTF-16 units
+        item.extend_from_slice(&1u32.to_le_bytes()); // run_count = 1
+        item.extend_from_slice(&5u16.to_le_bytes()); // start_index = 5 (out of bounds)
+        item.extend_from_slice(&0u16.to_le_bytes()); // font_index
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&encode_record(BRT_BEGIN_SST.as_u16(), &begin_payload));
+        data.extend_from_slice(&encode_record(BRT_SST_ITEM.as_u16(), &item));
+        data.extend_from_slice(&encode_record(BRT_END_SST.as_u16(), &[]));
+
+        let err =
+            parse_shared_strings(&data).expect_err("out-of-bounds run start must error, not panic");
+        assert!(matches!(err, XlsByeError::Biff12(_)));
+    }
+
+    #[test]
+    fn rejects_rich_run_count_exceeding_payload() {
+        // Regression: an attacker-controlled run count must not drive a huge
+        // pre-allocation that aborts the process. With no run bytes following,
+        // the parse should fail as a clean payload underrun instead.
+        let mut begin_payload = Vec::new();
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut item = vec![0x01u8];
+        item.extend_from_slice(&encode_wide_string("Hi"));
+        item.extend_from_slice(&u32::MAX.to_le_bytes()); // run_count = 0xFFFFFFFF, no runs follow
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&encode_record(BRT_BEGIN_SST.as_u16(), &begin_payload));
+        data.extend_from_slice(&encode_record(BRT_SST_ITEM.as_u16(), &item));
+        data.extend_from_slice(&encode_record(BRT_END_SST.as_u16(), &[]));
+
+        let err = parse_shared_strings(&data).expect_err("bogus run count must error, not abort");
+        assert!(matches!(err, XlsByeError::Biff12(_)));
     }
 }

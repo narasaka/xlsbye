@@ -259,17 +259,16 @@ impl<'a> PtgParser<'a> {
                 let data = if subtype == 0x04 {
                     // PtgAttrChoose (the CHOOSE jump table) is variable length:
                     // wCce (u16) branch count, then (wCce+1) u16 jump offsets. A
-                    // fixed size under-reads and desyncs the whole token stream.
+                    // fixed size under-reads and desyncs the whole token stream, so
+                    // we must consume the exact length to stay aligned — but the
+                    // table is never read downstream, so we don't retain it.
                     let wcce = self.read_u16("PtgAttrChoose wCce")? as usize;
                     let table_len = wcce
                         .checked_add(1)
                         .and_then(|entries| entries.checked_mul(2))
                         .ok_or(PtgParseError::LengthOverflow)?;
-                    let table = self.read_slice(table_len, "PtgAttrChoose jump table")?;
-                    let mut data = Vec::with_capacity(2 + table_len);
-                    data.extend_from_slice(&(wcce as u16).to_le_bytes());
-                    data.extend_from_slice(table);
-                    data
+                    self.read_slice(table_len, "PtgAttrChoose jump table")?;
+                    Vec::new()
                 } else {
                     let payload_len = match subtype {
                         0x01 | 0x02 | 0x08 | 0x10 | 0x20 | 0x21 | 0x40 | 0x41 | 0x80 => 2,
@@ -590,7 +589,6 @@ mod tests {
             vec![PtgToken::Int(1), PtgToken::Int(2), PtgToken::Add]
         );
     }
-
 
     #[test]
     fn parse_attr_choose_reads_variable_jump_table() {
