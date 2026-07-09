@@ -68,8 +68,13 @@ fn parse_sst_item(payload: &[u8]) -> Result<SharedStringEntry> {
     let text = cursor.read_wide_string()?;
 
     let has_rich_text = (flags & 0x01) != 0;
+    // fExtStr: a phonetic (furigana) block trails the string — and the rich runs,
+    // if any. It carries the ruby reading, not the cell's text value, so we don't
+    // model it; but we must not mistake it for a malformed record. The record is
+    // self-framed, so any bytes left after the parts we read are that block.
+    let has_phonetic = (flags & 0x02) != 0;
     if !has_rich_text {
-        if !cursor.is_empty() {
+        if !has_phonetic && !cursor.is_empty() {
             return Err(XlsByeError::Biff12(
                 "BrtSstItem plain string payload has trailing bytes".to_string(),
             ));
@@ -86,7 +91,7 @@ fn parse_sst_item(payload: &[u8]) -> Result<SharedStringEntry> {
         runs.push((start_index, font_index));
     }
 
-    if !cursor.is_empty() {
+    if !has_phonetic && !cursor.is_empty() {
         return Err(XlsByeError::Biff12(
             "BrtSstItem rich string payload has trailing bytes".to_string(),
         ));
@@ -208,6 +213,35 @@ mod tests {
                 SharedStringEntry::Plain("world".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn parses_plain_string_with_trailing_phonetic_block() {
+        // Regression: a plain shared string can carry a phonetic (furigana) block
+        // — flagged by fExtStr (0x02) — after the text. It's the ruby reading, not
+        // the value, so we keep the value and consume the trailing block instead
+        // of treating it as a malformed record.
+        let mut begin_payload = Vec::new();
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+
+        // flags = 0x02 (fExtStr, not rich), text "年", then the phonetic block
+        // (cch=2 "ネン" + run table) exactly as observed in the wild.
+        let mut item = vec![0x02u8];
+        item.extend_from_slice(&encode_wide_string("年"));
+        item.extend_from_slice(&[
+            0x02, 0x00, 0x00, 0x00, // phonetic cch = 2
+            0xCD, 0x30, 0xF3, 0x30, // "ネン"
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x35, 0x00, // phonetic run table
+        ]);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&encode_record(BRT_BEGIN_SST.as_u16(), &begin_payload));
+        data.extend_from_slice(&encode_record(BRT_SST_ITEM.as_u16(), &item));
+        data.extend_from_slice(&encode_record(BRT_END_SST.as_u16(), &[]));
+
+        let (sst, _) = parse_shared_strings(&data).expect("phonetic string should parse");
+        assert_eq!(sst, vec![SharedStringEntry::Plain("年".to_string())]);
     }
 
     #[test]
