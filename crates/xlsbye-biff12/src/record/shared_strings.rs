@@ -68,8 +68,13 @@ fn parse_sst_item(payload: &[u8]) -> Result<SharedStringEntry> {
     let text = cursor.read_wide_string()?;
 
     let has_rich_text = (flags & 0x01) != 0;
+    // fExtStr: a phonetic (furigana) block trails the string — and the rich runs,
+    // if any. It carries the ruby reading, not the cell's text value, so we don't
+    // model it; but we must not mistake it for a malformed record. The record is
+    // self-framed, so any bytes left after the parts we read are that block.
+    let has_phonetic = (flags & 0x02) != 0;
     if !has_rich_text {
-        if !cursor.is_empty() {
+        if !has_phonetic && !cursor.is_empty() {
             return Err(XlsByeError::Biff12(
                 "BrtSstItem plain string payload has trailing bytes".to_string(),
             ));
@@ -79,14 +84,18 @@ fn parse_sst_item(payload: &[u8]) -> Result<SharedStringEntry> {
 
     let run_count = usize::try_from(cursor.read_u32()?)
         .map_err(|_| XlsByeError::Biff12("rich text run count out of range".to_string()))?;
-    let mut runs = Vec::with_capacity(run_count);
+    // Each run is 4 bytes (u16 start + u16 font). run_count is attacker-controlled,
+    // so cap the pre-allocation by what the remaining payload could actually hold —
+    // otherwise a bogus count triggers a multi-GB allocation that aborts the process.
+    // A short count still fills exactly; a lying count just errors in the loop below.
+    let mut runs = Vec::with_capacity(run_count.min(cursor.remaining() / 4));
     for _ in 0..run_count {
         let start_index = usize::from(cursor.read_u16()?);
         let font_index = cursor.read_u16()?;
         runs.push((start_index, font_index));
     }
 
-    if !cursor.is_empty() {
+    if !has_phonetic && !cursor.is_empty() {
         return Err(XlsByeError::Biff12(
             "BrtSstItem rich string payload has trailing bytes".to_string(),
         ));
@@ -97,6 +106,12 @@ fn parse_sst_item(payload: &[u8]) -> Result<SharedStringEntry> {
     let mut rich_runs = Vec::with_capacity(runs.len() + 1);
 
     if let Some((first_start, _)) = runs.first() {
+        if *first_start > total_units {
+            return Err(XlsByeError::Biff12(format!(
+                "rich text run start index {} is out of bounds for string length {}",
+                first_start, total_units
+            )));
+        }
         if *first_start > 0 {
             let prefix = String::from_utf16_lossy(&utf16[..*first_start]);
             rich_runs.push(RichTextRun {
@@ -211,6 +226,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_plain_string_with_trailing_phonetic_block() {
+        // Regression: a plain shared string can carry a phonetic (furigana) block
+        // — flagged by fExtStr (0x02) — after the text. It's the ruby reading, not
+        // the value, so we keep the value and consume the trailing block instead
+        // of treating it as a malformed record.
+        let mut begin_payload = Vec::new();
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+
+        // flags = 0x02 (fExtStr, not rich), text "年", then the phonetic block
+        // (cch=2 "ネン" + run table) exactly as observed in the wild.
+        let mut item = vec![0x02u8];
+        item.extend_from_slice(&encode_wide_string("年"));
+        item.extend_from_slice(&[
+            0x02, 0x00, 0x00, 0x00, // phonetic cch = 2
+            0xCD, 0x30, 0xF3, 0x30, // "ネン"
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x35, 0x00, // phonetic run table
+        ]);
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&encode_record(BRT_BEGIN_SST.as_u16(), &begin_payload));
+        data.extend_from_slice(&encode_record(BRT_SST_ITEM.as_u16(), &item));
+        data.extend_from_slice(&encode_record(BRT_END_SST.as_u16(), &[]));
+
+        let (sst, _) = parse_shared_strings(&data).expect("phonetic string should parse");
+        assert_eq!(sst, vec![SharedStringEntry::Plain("年".to_string())]);
+    }
+
+    #[test]
     fn parses_rich_text_shared_string_runs() {
         let mut begin_payload = Vec::new();
         begin_payload.extend_from_slice(&1u32.to_le_bytes());
@@ -277,5 +321,53 @@ mod tests {
                 },
             ])]
         );
+    }
+
+    #[test]
+    fn rejects_rich_run_start_index_beyond_string_length() {
+        // Regression: a rich run whose start index exceeds the string's UTF-16
+        // length must return a clean error, not panic slicing `utf16[..start]`
+        // out of bounds. The leading run is the one that used to slice before the
+        // in-loop bounds check could run.
+        let mut begin_payload = Vec::new();
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut item = vec![0x01u8];
+        item.extend_from_slice(&encode_wide_string("Hi")); // 2 UTF-16 units
+        item.extend_from_slice(&1u32.to_le_bytes()); // run_count = 1
+        item.extend_from_slice(&5u16.to_le_bytes()); // start_index = 5 (out of bounds)
+        item.extend_from_slice(&0u16.to_le_bytes()); // font_index
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&encode_record(BRT_BEGIN_SST.as_u16(), &begin_payload));
+        data.extend_from_slice(&encode_record(BRT_SST_ITEM.as_u16(), &item));
+        data.extend_from_slice(&encode_record(BRT_END_SST.as_u16(), &[]));
+
+        let err =
+            parse_shared_strings(&data).expect_err("out-of-bounds run start must error, not panic");
+        assert!(matches!(err, XlsByeError::Biff12(_)));
+    }
+
+    #[test]
+    fn rejects_rich_run_count_exceeding_payload() {
+        // Regression: an attacker-controlled run count must not drive a huge
+        // pre-allocation that aborts the process. With no run bytes following,
+        // the parse should fail as a clean payload underrun instead.
+        let mut begin_payload = Vec::new();
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+        begin_payload.extend_from_slice(&1u32.to_le_bytes());
+
+        let mut item = vec![0x01u8];
+        item.extend_from_slice(&encode_wide_string("Hi"));
+        item.extend_from_slice(&u32::MAX.to_le_bytes()); // run_count = 0xFFFFFFFF, no runs follow
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&encode_record(BRT_BEGIN_SST.as_u16(), &begin_payload));
+        data.extend_from_slice(&encode_record(BRT_SST_ITEM.as_u16(), &item));
+        data.extend_from_slice(&encode_record(BRT_END_SST.as_u16(), &[]));
+
+        let err = parse_shared_strings(&data).expect_err("bogus run count must error, not abort");
+        assert!(matches!(err, XlsByeError::Biff12(_)));
     }
 }

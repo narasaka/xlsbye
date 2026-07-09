@@ -11,8 +11,13 @@ const GLOBAL_DEFINED_NAME_SCOPE: u32 = u32::MAX;
 pub fn parse_workbook(data: &[u8]) -> Result<WorkbookMeta> {
     let mut sheets = Vec::new();
     let mut formula_sheet_names = Vec::new();
-    let mut defined_names = Vec::new();
     let mut date1904 = false;
+    // First pass: collect sheets, extern-sheet names, and the raw defined-name
+    // records WITHOUT decompiling their formulas. A defined name's formula may
+    // reference another name by an index that is defined *later* in the stream
+    // (a forward reference), so no formula can be resolved until the whole name
+    // table is known.
+    let mut raw_names: Vec<RawDefinedName> = Vec::new();
 
     for record in RecordIter::new(data) {
         let (record_type, payload) = record?;
@@ -27,16 +32,7 @@ pub fn parse_workbook(data: &[u8]) -> Result<WorkbookMeta> {
                 formula_sheet_names = parse_extern_sheet_names(payload, &sheets);
             }
             ty if ty == BRT_DEFINED_NAME.as_u16() => {
-                let names = defined_names
-                    .iter()
-                    .map(|name: &DefinedName| (name.name.clone(), name.formula.clone()))
-                    .collect::<Vec<_>>();
-                let sheet_names = if formula_sheet_names.is_empty() {
-                    sheets.iter().map(|sheet| sheet.name.clone()).collect::<Vec<_>>()
-                } else {
-                    formula_sheet_names.clone()
-                };
-                defined_names.push(parse_defined_name(payload, &sheet_names, &names)?);
+                raw_names.push(parse_defined_name_header(payload)?);
             }
             _ => {}
         }
@@ -46,6 +42,36 @@ pub fn parse_workbook(data: &[u8]) -> Result<WorkbookMeta> {
         formula_sheet_names = sheets.iter().map(|sheet| sheet.name.clone()).collect();
     }
 
+    // The complete index→name table. Name resolution only needs the names (never
+    // their formula text), so the empty formula string here is fine — the table
+    // exists purely so PtgName indices resolve against every name, forward
+    // references included.
+    let name_table: Vec<(String, String)> = raw_names
+        .iter()
+        .map(|raw| (raw.name.clone(), String::new()))
+        .collect();
+
+    // Second pass: now that every name is known, decompile each name's formula
+    // against the full table.
+    let mut defined_names = Vec::with_capacity(raw_names.len());
+    for raw in &raw_names {
+        let formula = decompile_formula(&raw.formula_bytes, &formula_sheet_names, &name_table)
+            .map_err(|err| XlsByeError::Formula(format!("defined name '{}': {err}", raw.name)))?;
+
+        let sheet_index = if raw.itab == GLOBAL_DEFINED_NAME_SCOPE {
+            None
+        } else {
+            Some(raw.itab)
+        };
+
+        defined_names.push(DefinedName {
+            name: raw.name.clone(),
+            formula,
+            sheet_index,
+            hidden: raw.hidden,
+        });
+    }
+
     Ok(WorkbookMeta {
         sheets,
         formula_sheet_names,
@@ -53,6 +79,16 @@ pub fn parse_workbook(data: &[u8]) -> Result<WorkbookMeta> {
         has_vba: false,
         date1904,
     })
+}
+
+/// A defined-name record with its formula still in raw BIFF12 token form. The
+/// name string is decoded eagerly (the index table needs it) but the formula is
+/// deferred until every name is known — see [`parse_workbook`].
+struct RawDefinedName {
+    name: String,
+    itab: u32,
+    hidden: bool,
+    formula_bytes: Vec<u8>,
 }
 
 fn parse_extern_sheet_names(payload: &[u8], sheets: &[SheetMeta]) -> Vec<String> {
@@ -117,11 +153,10 @@ fn parse_bundle_sheet(payload: &[u8]) -> Result<SheetMeta> {
     })
 }
 
-fn parse_defined_name(
-    payload: &[u8],
-    sheets: &[String],
-    names: &[(String, String)],
-) -> Result<DefinedName> {
+/// Read a defined-name record's header (flags, scope, name) and capture its
+/// formula token bytes for later decompilation. Deferring the decompile is what
+/// lets forward name references resolve — see [`parse_workbook`].
+fn parse_defined_name_header(payload: &[u8]) -> Result<RawDefinedName> {
     let mut cursor = RecordCursor::new(payload);
     let flags = cursor.read_u32()?;
     let hidden = flags & 0x1 != 0;
@@ -130,22 +165,13 @@ fn parse_defined_name(
     let name = cursor.read_wide_string()?;
     let formula_len = usize::try_from(cursor.read_u32()?)
         .map_err(|_| XlsByeError::Biff12("defined name formula length out of range".to_string()))?;
-    let formula_bytes = cursor.read_bytes(formula_len)?;
+    let formula_bytes = cursor.read_bytes(formula_len)?.to_vec();
 
-    let formula = decompile_formula(formula_bytes, sheets, names)
-        .map_err(|err| XlsByeError::Formula(format!("defined name '{name}': {err}")))?;
-
-    let sheet_index = if itab == GLOBAL_DEFINED_NAME_SCOPE {
-        None
-    } else {
-        Some(itab)
-    };
-
-    Ok(DefinedName {
+    Ok(RawDefinedName {
         name,
-        formula,
-        sheet_index,
+        itab,
         hidden,
+        formula_bytes,
     })
 }
 
@@ -281,5 +307,36 @@ mod tests {
         let data = encode_record(BRT_BUNDLE_SH.as_u16(), &payload);
         let err = parse_workbook(&data).expect_err("invalid visibility should fail");
         assert!(format!("{err}").contains("invalid sheet visibility"));
+    }
+
+    fn defined_name_record(name: &str, formula: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes()); // flags
+        payload.push(0); // keyboard shortcut
+        payload.extend_from_slice(&GLOBAL_DEFINED_NAME_SCOPE.to_le_bytes()); // itab (global)
+        push_wide_string(&mut payload, name);
+        payload.extend_from_slice(&(formula.len() as u32).to_le_bytes());
+        payload.extend_from_slice(formula);
+        encode_record(BRT_DEFINED_NAME.as_u16(), &payload)
+    }
+
+    #[test]
+    fn resolves_forward_referencing_defined_names() {
+        // Regression: "Alpha" is defined first but its formula references "Beta"
+        // (name index 2), which appears *after* it. Decompiling each name as it
+        // is read fails with "unknown name index: 2"; building the whole name
+        // table first (two-pass) resolves the forward reference.
+        let alpha_formula = [0x23, 0x02, 0x00, 0x00, 0x00]; // PtgName -> 1-based index 2
+        let beta_formula = [0x1E, 0x01, 0x00]; // PtgInt(1)
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&defined_name_record("Alpha", &alpha_formula));
+        data.extend_from_slice(&defined_name_record("Beta", &beta_formula));
+
+        let meta = parse_workbook(&data).expect("forward-referencing names should resolve");
+        assert_eq!(meta.defined_names.len(), 2);
+        assert_eq!(meta.defined_names[0].name, "Alpha");
+        assert_eq!(meta.defined_names[0].formula, "Beta");
+        assert_eq!(meta.defined_names[1].name, "Beta");
     }
 }

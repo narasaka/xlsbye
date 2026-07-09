@@ -256,17 +256,31 @@ impl<'a> PtgParser<'a> {
             0x19 => {
                 let subtype_offset = self.pos;
                 let subtype = self.read_u8("PtgAttr subtype")?;
-                let payload_len = match subtype {
-                    0x01 | 0x02 | 0x08 | 0x10 | 0x20 | 0x21 | 0x40 | 0x41 | 0x80 => 2,
-                    0x04 => 10,
-                    _ => {
-                        return Err(PtgParseError::UnknownAttrSubtype {
-                            subtype,
-                            offset: subtype_offset,
-                        })
-                    }
+                let data = if subtype == 0x04 {
+                    // PtgAttrChoose (the CHOOSE jump table) is variable length:
+                    // wCce (u16) branch count, then (wCce+1) u16 jump offsets. A
+                    // fixed size under-reads and desyncs the whole token stream, so
+                    // we must consume the exact length to stay aligned — but the
+                    // table is never read downstream, so we don't retain it.
+                    let wcce = self.read_u16("PtgAttrChoose wCce")? as usize;
+                    let table_len = wcce
+                        .checked_add(1)
+                        .and_then(|entries| entries.checked_mul(2))
+                        .ok_or(PtgParseError::LengthOverflow)?;
+                    self.read_slice(table_len, "PtgAttrChoose jump table")?;
+                    Vec::new()
+                } else {
+                    let payload_len = match subtype {
+                        0x01 | 0x02 | 0x08 | 0x10 | 0x20 | 0x21 | 0x40 | 0x41 | 0x80 => 2,
+                        _ => {
+                            return Err(PtgParseError::UnknownAttrSubtype {
+                                subtype,
+                                offset: subtype_offset,
+                            })
+                        }
+                    };
+                    self.read_vec(payload_len, "PtgAttr payload")?
                 };
-                let data = self.read_vec(payload_len, "PtgAttr payload")?;
                 PtgToken::Attr(PtgAttrToken { subtype, data })
             }
 
@@ -574,6 +588,35 @@ mod tests {
             tokens,
             vec![PtgToken::Int(1), PtgToken::Int(2), PtgToken::Add]
         );
+    }
+
+    #[test]
+    fn parse_attr_choose_reads_variable_jump_table() {
+        // Regression: PtgAttrChoose (the CHOOSE jump table) is variable length —
+        // grbit(1) + wCce(u16) + (wCce+1) u16 offsets — not a fixed payload. If
+        // its length is miscomputed the parser desyncs and misreads whatever
+        // follows. Here a 2-branch CHOOSE is framed by ordinary tokens whose
+        // exact values only survive if the jump table is skipped correctly.
+        let rgce = [
+            0x1E, 0x03, 0x00, // PtgInt(3)   — the CHOOSE index
+            // PtgAttrChoose: grbit=0x04, wCce=2, then (2+1) u16 jump offsets
+            0x19, 0x04, 0x02, 0x00, 0xAA, 0xAA, 0xBB, 0xBB, 0xCC, 0xCC,
+            0x1E, 0x0A, 0x00, // PtgInt(10)  — branch 1
+            0x1E, 0x14, 0x00, // PtgInt(20)  — branch 2
+            0x42, 0x03, 0x64, 0x00, // PtgFuncVar CHOOSE (cparams=3, iftab=100)
+        ];
+
+        let tokens = parse_ptg_tokens(&rgce).expect("PtgAttrChoose rgce should parse");
+
+        assert_eq!(tokens.len(), 5);
+        assert_eq!(tokens[0], PtgToken::Int(3));
+        assert!(matches!(&tokens[1], PtgToken::Attr(attr) if attr.subtype == 0x04));
+        assert_eq!(tokens[2], PtgToken::Int(10));
+        assert_eq!(tokens[3], PtgToken::Int(20));
+        assert!(matches!(
+            tokens[4],
+            PtgToken::FuncVar { iftab: 100, argc: 3, .. }
+        ));
     }
 
     #[test]
